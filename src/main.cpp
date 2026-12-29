@@ -3,6 +3,7 @@
 #include <controller.h>
 #include <midi_export.h>
 
+#include "keyboard.h"
 #include "ui.h"
 
 namespace {
@@ -16,6 +17,7 @@ constexpr uint32_t FRAME_MS = 33;
 
 Looper looper;
 Controller controller(looper);
+Keyboard keyboard;
 SemaphoreHandle_t lock;
 M5Canvas canvas(&M5Cardputer.Display);
 Snapshot snapshot;
@@ -81,29 +83,22 @@ char keyChar(int x, int y) {
 }
 
 void pollKeys(uint32_t now) {
-    static uint64_t previous = 0;
-    constexpr uint64_t FN_BIT = 1ULL << (2 * 14);
-
-    // The ADV keyboard controller reports one press or release per update.
-    for (int i = 0; i < 8; ++i) {
-        M5Cardputer.Keyboard.updateKeyList();
-        uint64_t current = 0;
-        for (const auto &key : M5Cardputer.Keyboard.keyList()) current |= 1ULL << (key.y * 14 + key.x);
-        if (current == previous) continue;
+    static bool fn = false;
+    KeyEvent event;
+    while (keyboard.read(event)) {
+        if (event.x == 0 && event.y == 2) {
+            fn = event.pressed;
+            continue;
+        }
+        const char c = keyChar(event.x, event.y);
+        if (!c) continue;
 
         Lock guard;
-        for (int bit = 0; bit < 4 * 14; ++bit) {
-            const uint64_t mask = 1ULL << bit;
-            if (!((current ^ previous) & mask)) continue;
-            const char c = keyChar(bit % 14, bit / 14);
-            if (!c) continue;
-            if (current & mask) {
-                controller.keyDown(c, current & FN_BIT, now);
-            } else {
-                controller.keyUp(c);
-            }
+        if (event.pressed) {
+            controller.keyDown(c, fn, now);
+        } else {
+            controller.keyUp(c);
         }
-        previous = current;
     }
 }
 
@@ -166,7 +161,8 @@ void pollSerial(uint32_t now) {
 
 void setup() {
     auto cfg = M5.config();
-    M5Cardputer.begin(cfg, true);
+    M5Cardputer.begin(cfg, false);  // the library's keyboard reader is not used
+    const bool keyboardReady = keyboard.begin();
     Serial.begin(115200);
     Serial.setTxTimeoutMs(50);
     Serial.setTimeout(50);
@@ -177,7 +173,7 @@ void setup() {
 
     lock = xSemaphoreCreateMutex();
     controller.loadDemo();
-    controller.showMessage("SYNTHPUTER - SPACE to play", millis());
+    controller.showMessage(keyboardReady ? "SYNTHPUTER - SPACE to play" : "KEYBOARD NOT FOUND", millis());
     startAudio();
 }
 

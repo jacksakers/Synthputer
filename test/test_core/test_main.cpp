@@ -6,6 +6,7 @@
 #include <vector>
 
 #include <controller.h>
+#include <keymatrix.h>
 #include <midi_export.h>
 
 namespace {
@@ -154,6 +155,16 @@ void test_midi_file_structure() {
     TEST_ASSERT_TRUE(std::search(midi.begin(), midi.end(), kick, kick + 4) != midi.end());
 }
 
+void test_keyboard_events_decode_to_positions() {
+    KeyEvent e;
+    TEST_ASSERT_TRUE(decodeKeyEvent(0x80 | 1, e));  // top left, pressed
+    TEST_ASSERT_TRUE(e.x == 0 && e.y == 0 && e.pressed);
+    TEST_ASSERT_TRUE(decodeKeyEvent(68, e));  // bottom right, released
+    TEST_ASSERT_TRUE(e.x == 13 && e.y == 3 && !e.pressed);
+    TEST_ASSERT_FALSE(decodeKeyEvent(0, e));     // empty queue
+    TEST_ASSERT_FALSE(decodeKeyEvent(0xE1, e));  // unused GPIO pin, not a key
+}
+
 }  // namespace
 
 void setUp() {}
@@ -170,5 +181,6 @@ int main() {
     RUN_TEST(test_keys_edit_move_and_extend);
     RUN_TEST(test_longer_loop_repeats_existing_bars);
     RUN_TEST(test_midi_file_structure);
+    RUN_TEST(test_keyboard_events_decode_to_positions);
     return UNITY_END();
 }
