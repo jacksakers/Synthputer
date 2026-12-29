@@ -2,8 +2,10 @@
 
 #include <controller.h>
 #include <midi_export.h>
+#include <song_file.h>
 
 #include "keyboard.h"
+#include "storage.h"
 #include "ui.h"
 
 namespace {
@@ -14,10 +16,14 @@ constexpr size_t DMA_COUNT = 8;
 // Two buffers queued in the speaker plus the I2S DMA chain.
 constexpr int LATENCY_SAMPLES = 2 * BUFFER_SAMPLES + DMA_LENGTH * DMA_COUNT;
 constexpr uint32_t FRAME_MS = 33;
+constexpr uint32_t AUTOSAVE_MS = 1000;
+const char *const AUTOSAVE_PATH = "/autosave.syn";
 
 Looper looper;
 Controller controller(looper);
 Keyboard keyboard;
+bool storageReady = false;
+std::vector<uint8_t> autosaved;  // what the autosave file holds
 SemaphoreHandle_t lock;
 M5Canvas canvas(&M5Cardputer.Display);
 Snapshot snapshot;
@@ -83,22 +89,77 @@ char keyChar(int x, int y) {
 }
 
 void pollKeys(uint32_t now) {
-    static bool fn = false;
+    static bool fn = false, ctrl = false, shift = false;
     KeyEvent event;
     while (keyboard.read(event)) {
         if (event.x == 0 && event.y == 2) {
             fn = event.pressed;
-            continue;
+        } else if (event.x == 0 && event.y == 3) {
+            ctrl = event.pressed;
+        } else if (event.x == 1 && event.y == 2) {
+            shift = event.pressed;
         }
         const char c = keyChar(event.x, event.y);
         if (!c) continue;
 
         Lock guard;
         if (event.pressed) {
-            controller.keyDown(c, fn, now);
+            controller.keyDown(c, fn || ctrl, now, shift);
         } else {
             controller.keyUp(c);
         }
+    }
+}
+
+const char *slotPath(int slot) {
+    static char path[16];
+    snprintf(path, sizeof(path), "/loop%d.syn", slot + 1);
+    return path;
+}
+
+// Restores the saved slots and whatever was being worked on last.
+void restore() {
+    if (!storageReady) {
+        controller.loadDemo();
+        return;
+    }
+    for (int i = 0; i < SLOT_COUNT; ++i) controller.setSlot(i, storage::read(slotPath(i)));
+    autosaved = storage::read(AUTOSAVE_PATH);
+    Song song;
+    if (parseSong(autosaved, song)) {
+        controller.showSong(song);
+    } else {
+        controller.loadDemo();
+    }
+}
+
+// Writing flash briefly stalls the whole chip, audibly, so wait for the transport to stop.
+void autosave(uint32_t now) {
+    static uint32_t lastCheck = 0;
+    static Song song;
+    if (!storageReady || now - lastCheck < AUTOSAVE_MS) return;
+    lastCheck = now;
+    {
+        Lock guard;
+        if (looper.playing()) return;
+        song = looper.song;
+    }
+    auto data = serializeSong(song);
+    if (data != autosaved && storage::write(AUTOSAVE_PATH, data)) autosaved = std::move(data);
+}
+
+void saveChangedSlot(uint32_t now) {
+    int slot;
+    std::vector<uint8_t> data;
+    {
+        Lock guard;
+        slot = controller.takeChangedSlot();
+        if (slot >= 0) data = controller.slotData(slot);
+    }
+    if (slot < 0) return;
+    if (!storageReady || !storage::write(slotPath(slot), data)) {
+        Lock guard;
+        controller.showMessage("FLASH WRITE FAILED", now);
     }
 }
 
@@ -124,10 +185,11 @@ void sendMidi() {
 }
 
 // Commands from the computer: e = export, s = status, f = screenshot,
-// k<char> = press and release a key.
+// k<char> = press and release a key (K<char> with fn, A<char> with shift).
 void pollSerial(uint32_t now) {
     while (Serial.available()) {
-        switch (Serial.read()) {
+        const int command = Serial.read();
+        switch (command) {
             case 'e':
                 sendMidi();
                 break;
@@ -145,11 +207,13 @@ void pollSerial(uint32_t now) {
             case 'f':
                 sendHex("SCREEN", static_cast<const uint8_t *>(canvas.getBuffer()), canvas.bufferLength());
                 break;
-            case 'k': {
+            case 'k':
+            case 'K':
+            case 'A': {
                 char c;
                 if (Serial.readBytes(&c, 1) != 1) break;
                 Lock guard;
-                controller.keyDown(c, false, now);
+                controller.keyDown(c, command == 'K', now, command == 'A');
                 controller.keyUp(c);
                 break;
             }
@@ -172,8 +236,12 @@ void setup() {
     canvas.createSprite(M5Cardputer.Display.width(), M5Cardputer.Display.height());
 
     lock = xSemaphoreCreateMutex();
-    controller.loadDemo();
-    controller.showMessage(keyboardReady ? "SYNTHPUTER - SPACE to play" : "KEYBOARD NOT FOUND", millis());
+    storageReady = storage::begin();
+    restore();
+    const char *greeting = !keyboardReady  ? "KEYBOARD NOT FOUND"
+                           : !storageReady ? "NO STORAGE: CAN'T SAVE"
+                                           : "SYNTHPUTER - SPACE to play";
+    controller.showMessage(greeting, millis());
     startAudio();
 }
 
@@ -196,6 +264,8 @@ void loop() {
         Lock guard;
         controller.showMessage("MIDI SENT OVER USB", now);
     }
+    saveChangedSlot(now);
+    autosave(now);
 
     if (controller.view.volume != volume) {
         volume = controller.view.volume;

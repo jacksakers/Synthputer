@@ -5,7 +5,7 @@ Needs pyserial, which ships with PlatformIO:
     ~/.platformio/penv/bin/python tools/synthputer.py midi [loop.mid]
     ... status
     ... screenshot [screen.png]
-    ... keys "2 " (press keys remotely)
+    ... keys "2 " (press keys remotely; ^x is fn+x, +x is shift+x)
 """
 
 import argparse
@@ -70,8 +70,13 @@ def main():
             save_png(path, bytes.fromhex(read_line(port, "SCREEN")))
             print(f"Saved {path}")
         else:
+            prefix = b"k"
             for key in args.argument or "":
-                port.write(b"k" + key.encode("ascii"))
+                if key in "^+":
+                    prefix = b"K" if key == "^" else b"A"
+                    continue
+                port.write(prefix + key.encode("ascii"))
+                prefix = b"k"
                 time.sleep(0.05)
 
 

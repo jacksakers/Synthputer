@@ -33,6 +33,14 @@ struct Song {
     int steps() const { return bars * STEPS_PER_BAR; }
 };
 
+// A run of steps lifted from one track, with note positions relative to its start.
+struct Clip {
+    Note notes[MAX_NOTES];
+    int count = 0;
+    int length = 0;  // in steps; 0 means nothing was copied
+    bool drums = false;
+};
+
 // Step sequencer and live recorder driving the synth, clocked by rendered samples.
 class Looper {
 public:
@@ -51,6 +59,7 @@ public:
     void stop();
     bool playing() const { return playing_; }
     int playStep() const { return step_; }
+    uint32_t pass() const { return pass_; }  // changes each time the loop comes round
 
     // Adds or replaces a note. Bass is monophonic: one note per step.
     bool addNote(TrackId track, int step, int pitch, int len);
@@ -60,6 +69,13 @@ public:
     // Moves every note on a step to an empty one, wrapping around the loop.
     // Returns the step the notes are on afterwards.
     int moveStep(TrackId track, int from, int delta);
+
+    Clip copy(TrackId track, int first, int length) const;
+    // Replaces the destination steps. Anything past the end of the loop is dropped.
+    void paste(TrackId track, int at, const Clip &clip);
+    void clearRange(TrackId track, int first, int length);
+    // Swaps in a different song, keeping the transport running.
+    void load(const Song &next);
 
     // Live playing. With record set and the transport running, also writes into the loop.
     void press(TrackId track, int pitch, bool record);
@@ -80,6 +96,7 @@ private:
     bool playing_ = false;
     int step_ = 0;
     int nextStep_ = 0;
+    uint32_t pass_ = 0;
     float untilNext_ = 0;
     float interval_ = 0;
     uint32_t clock_ = 0;

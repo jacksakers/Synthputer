@@ -13,6 +13,7 @@ constexpr uint16_t BG = rgb(0, 0, 0);
 constexpr uint16_t CELL = rgb(36, 36, 40);
 constexpr uint16_t CELL_BEAT = rgb(58, 58, 64);
 constexpr uint16_t PLAYHEAD = rgb(110, 110, 120);
+constexpr uint16_t SELECTED = rgb(105, 75, 150);
 constexpr uint16_t TEXT = rgb(225, 225, 225);
 constexpr uint16_t DIM = rgb(120, 120, 128);
 constexpr uint16_t RED = rgb(255, 50, 50);
@@ -28,6 +29,11 @@ constexpr int ROLL_ROWS = 11;
 constexpr int ROLL_ROW_H = GRID_H / ROLL_ROWS;
 
 int cellX(int column) { return LABEL_W + column * CELL_W + (column / 4) * 2; }
+
+bool isSelected(const Snapshot &s, int step) {
+    if (s.view.anchor < 0) return false;
+    return step >= std::min(s.view.anchor, s.view.cursorStep) && step <= std::max(s.view.anchor, s.view.cursorStep);
+}
 
 void statusBar(M5Canvas &c, const Snapshot &s, int page) {
     if (s.playing) {
@@ -80,6 +86,7 @@ void drumGrid(M5Canvas &c, const Snapshot &s, int first) {
         for (int col = 0; col < STEPS_PER_BAR; ++col) {
             const int step = first + col;
             uint16_t color = col % 4 == 0 ? CELL_BEAT : CELL;
+            if (isSelected(s, step)) color = SELECTED;
             if (s.playing && step == s.playStep) color = PLAYHEAD;
             if (track.find(step, lane) >= 0) color = track.muted ? DIM : COLORS[DRUMS];
             c.fillRect(cellX(col), y, CELL_W - 1, ROW_H - 1, color);
@@ -124,6 +131,7 @@ void pianoRoll(M5Canvas &c, const Snapshot &s, int first, bool editing) {
         c.drawString(name, 6, y);
         for (int col = 0; col < STEPS_PER_BAR; ++col) {
             uint16_t color = sharp ? CELL : CELL_BEAT;
+            if (isSelected(s, first + col)) color = SELECTED;
             if (s.playing && first + col == s.playStep) color = PLAYHEAD;
             c.fillRect(cellX(col), y, CELL_W - 1, ROLL_ROW_H - 1, color);
         }
@@ -179,25 +187,69 @@ void footer(M5Canvas &c, const Snapshot &s, uint32_t now) {
     c.drawString("` help", 204, 124);
 }
 
-void helpScreen(M5Canvas &c) {
-    static const char *const LINES[] = {
-        "SPACE play/stop   TAB record",
-        "1 2 3 drum/bass/lead   m mute",
-        "asdf.. play notes   z x octave",
-        ", / step   ; . lane or pitch",
-        "ENTER add/remove  ' note length",
-        "fn+arrows move  DEL erase step",
-        "4 sound  5 bars  6 click",
-        "c v cutoff/tune   b n decay",
-        "- = BPM  [ ] swing  9 0 volume",
-        "fn+e export MIDI  fn+d demo",
-        "fn+DEL clear track",
+void helpScreen(M5Canvas &c, int page) {
+    static const char *const PAGES[HELP_PAGES][11] = {
+        {
+            "SPACE play/stop   TAB record",
+            "1 2 3 drum/bass/lead   m mute",
+            "asdf.. play notes   z x octave",
+            ", / step   ; . lane or pitch",
+            "ENTER add/remove  ' note length",
+            "fn+arrows move  DEL erase step",
+            "4 sound  5 bars  6 click",
+            "c v cutoff/tune   b n decay",
+            "- = BPM  [ ] swing  9 0 volume",
+            "",
+            "` more",
+        },
+        {
+            "shift + , /    select steps",
+            "ctrl/fn + c    copy  (or whole bar)",
+            "ctrl/fn + x    cut",
+            "ctrl/fn + v    paste at cursor",
+            "ctrl/fn + a    select all steps",
+            "ctrl/fn + s    save / load loops",
+            "ctrl/fn + e    export MIDI",
+            "ctrl/fn + d    load demo",
+            "fn + DEL       clear track",
+            "ctrl/fn + z y  undo / redo",
+            "` close",
+        },
     };
     c.setTextColor(TEXT);
     int y = 3;
-    for (const char *line : LINES) {
+    for (const char *line : PAGES[page - 1]) {
         c.drawString(line, 4, y);
         y += 12;
+    }
+}
+
+void slotScreen(M5Canvas &c, const Snapshot &s, uint32_t now) {
+    c.setTextColor(TEXT);
+    c.drawString("SAVED LOOPS", 4, 3);
+    c.setTextColor(DIM);
+    c.drawString("` back", 200, 3);
+
+    for (int i = 0; i < SLOT_COUNT; ++i) {
+        const SlotInfo &slot = s.view.slots[i];
+        const int y = 15 + i * 12;
+        char text[40];
+        if (slot.used) {
+            std::snprintf(text, sizeof(text), "%d  %3d BPM  %d BAR%s  %d notes", i + 1, slot.bpm, slot.bars,
+                          slot.bars > 1 ? "S" : " ", slot.notes);
+        } else {
+            std::snprintf(text, sizeof(text), "%d  -", i + 1);
+        }
+        if (i == s.view.slot) c.fillRoundRect(0, y - 2, 240, 12, 2, CELL_BEAT);
+        c.setTextColor(slot.used ? TEXT : DIM);
+        c.drawString(text, 8, y);
+    }
+
+    c.setTextColor(DIM);
+    c.drawString("ENTER load  s save  n new  DEL erase", 4, 113);
+    if (s.view.message[0] && now - s.view.messageMs < 3000) {
+        c.setTextColor(TFT_WHITE);
+        c.drawString(s.view.message, 4, 125);
     }
 }
 
@@ -207,12 +259,16 @@ void drawUi(M5Canvas &c, const Snapshot &s, uint32_t now) {
     c.fillScreen(BG);
     c.setTextSize(1);
     if (s.view.help) {
-        helpScreen(c);
+        helpScreen(c, s.view.help);
+        return;
+    }
+    if (s.view.menu) {
+        slotScreen(c, s, now);
         return;
     }
 
-    // Follow the playhead unless the player has just been editing.
-    const bool editing = s.view.edited && now - s.view.lastEditMs < 4000;
+    // Follow the playhead unless the player has been editing.
+    const bool editing = s.view.anchor >= 0 || (s.view.edited && now - s.view.lastEditMs < 4000);
     const int focus = s.playing && !editing ? s.playStep : s.view.cursorStep;
     const int page = focus / STEPS_PER_BAR;
     const int first = page * STEPS_PER_BAR;

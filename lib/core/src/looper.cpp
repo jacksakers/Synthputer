@@ -58,6 +58,7 @@ void Looper::setBars(int bars) {
 
 void Looper::play() {
     playing_ = true;
+    ++pass_;
     step_ = 0;
     nextStep_ = 0;
     untilNext_ = 0;
@@ -110,6 +111,41 @@ int Looper::moveStep(TrackId id, int from, int delta) {
         if (track.notes[i].step == from) track.notes[i].step = static_cast<uint8_t>(to);
     }
     return to;
+}
+
+Clip Looper::copy(TrackId id, int first, int length) const {
+    const Track &track = song.tracks[id];
+    Clip clip;
+    clip.length = length;
+    clip.drums = id == DRUMS;
+    for (int i = 0; i < track.count; ++i) {
+        Note n = track.notes[i];
+        if (n.step < first || n.step >= first + length) continue;
+        n.step = static_cast<uint8_t>(n.step - first);
+        clip.notes[clip.count++] = n;
+    }
+    return clip;
+}
+
+void Looper::clearRange(TrackId id, int first, int length) {
+    for (int step = first; step < first + length; ++step) removeStep(id, step);
+}
+
+void Looper::paste(TrackId id, int at, const Clip &clip) {
+    clearRange(id, at, std::min(clip.length, song.steps() - at));
+    for (int i = 0; i < clip.count; ++i) {
+        const Note &n = clip.notes[i];
+        if (at + n.step < song.steps()) addNote(id, at + n.step, n.pitch, n.len);
+    }
+}
+
+void Looper::load(const Song &next) {
+    synth.releaseSequenced();
+    song = next;
+    nextStep_ %= song.steps();
+    step_ %= song.steps();
+    // Keys still held down must not resize notes in the new song.
+    for (auto &h : held_) h.active = false;
 }
 
 float Looper::stepStart(int step) const {
@@ -192,6 +228,8 @@ void Looper::render(int16_t *out, size_t count) {
         size_t n = std::min(count, BLOCK);
         if (playing_) {
             if (untilNext_ <= 0) {
+                // interval_ is still zero on the very first step, which play() counted.
+                if (nextStep_ == 0 && interval_ > 0) ++pass_;
                 step_ = nextStep_;
                 nextStep_ = (step_ + 1) % song.steps();
                 const float end = step_ + 1 == song.steps() ? song.steps() * stepSamples() : stepStart(step_ + 1);

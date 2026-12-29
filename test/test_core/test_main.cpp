@@ -8,6 +8,7 @@
 #include <controller.h>
 #include <keymatrix.h>
 #include <midi_export.h>
+#include <song_file.h>
 
 namespace {
 
@@ -165,6 +166,160 @@ void test_keyboard_events_decode_to_positions() {
     TEST_ASSERT_FALSE(decodeKeyEvent(0xE1, e));  // unused GPIO pin, not a key
 }
 
+void test_copying_a_bar_repeats_it_into_the_next() {
+    static Looper looper;
+    static Controller keys(looper);
+    looper.setBars(2);
+    looper.addNote(DRUMS, 0, 0, 1);
+    looper.addNote(DRUMS, 5, 2, 1);
+    looper.addNote(DRUMS, 20, 7, 1);  // replaced by the paste
+
+    keys.keyDown('c', true, 0);
+    TEST_ASSERT_EQUAL(16, keys.view.cursorStep);
+    keys.keyDown('v', true, 0);
+
+    const Track &drums = looper.song.tracks[DRUMS];
+    TEST_ASSERT_EQUAL(4, drums.count);
+    TEST_ASSERT_GREATER_OR_EQUAL(0, drums.find(16, 0));
+    TEST_ASSERT_GREATER_OR_EQUAL(0, drums.find(21, 2));
+}
+
+void test_selection_copy_cut_and_paste() {
+    static Looper looper;
+    static Controller keys(looper);
+    looper.addNote(BASS, 0, 40, 1);
+    looper.addNote(BASS, 1, 43, 1);
+    const Track &bass = looper.song.tracks[BASS];
+
+    keys.keyDown('2', false, 0);
+    keys.keyDown('/', false, 0, true);  // shift selects steps 0 and 1
+    keys.keyUp('/');
+    keys.keyDown('c', true, 0);
+    keys.keyDown('v', true, 0);
+    keys.keyDown('v', true, 0);  // tiles
+    TEST_ASSERT_EQUAL(6, bass.count);
+    TEST_ASSERT_GREATER_OR_EQUAL(0, bass.find(5, 43));
+
+    // Synth notes go to the other synth track, never to the drums.
+    keys.keyDown('1', false, 0);
+    keys.keyDown('v', true, 0);
+    TEST_ASSERT_EQUAL(0, looper.song.tracks[DRUMS].count);
+    keys.keyDown('3', false, 0);
+    keys.keyDown('v', true, 0);
+    TEST_ASSERT_EQUAL(2, looper.song.tracks[LEAD].count);
+
+    keys.keyDown('2', false, 0);
+    keys.keyDown('a', true, 0);
+    keys.keyDown('x', true, 0);
+    TEST_ASSERT_EQUAL(0, bass.count);
+    keys.keyDown('v', true, 0);
+    TEST_ASSERT_EQUAL(6, bass.count);
+}
+
+void test_saved_loop_round_trips_and_rejects_damage() {
+    static Looper looper;
+    static Controller keys(looper);
+    keys.loadDemo();
+    looper.setBpm(133);
+    looper.song.tracks[LEAD].params.sound = 3;
+    const auto data = serializeSong(looper.song);
+
+    static Song restored;
+    TEST_ASSERT_TRUE(parseSong(data, restored));
+    TEST_ASSERT_TRUE(serializeSong(restored) == data);
+
+    auto damaged = data;
+    damaged.pop_back();
+    TEST_ASSERT_FALSE(parseSong(damaged, restored));
+    damaged = data;
+    damaged[5] = 0;  // tempo
+    TEST_ASSERT_FALSE(parseSong(damaged, restored));
+    TEST_ASSERT_EQUAL(133, restored.bpm);
+}
+
+void test_slots_save_load_and_guard_unsaved_work() {
+    static Looper looper;
+    static Controller keys(looper);
+    looper.addNote(BASS, 0, 40, 1);
+
+    keys.keyDown('s', true, 0);
+    keys.keyDown('s', false, 0);
+    TEST_ASSERT_EQUAL(0, keys.takeChangedSlot());
+    TEST_ASSERT_EQUAL(-1, keys.takeChangedSlot());
+    TEST_ASSERT_TRUE(keys.view.slots[0].used);
+
+    // Overwriting a slot with something else needs a second press.
+    looper.addNote(BASS, 4, 45, 1);
+    keys.keyDown('s', false, 0);
+    TEST_ASSERT_EQUAL(1, keys.view.slots[0].notes);
+
+    // So does loading over work that is in no slot.
+    keys.keyDown(KEY_CH_ENTER, false, 0);
+    TEST_ASSERT_EQUAL(2, looper.song.tracks[BASS].count);
+    keys.keyDown(KEY_CH_ENTER, false, 0);
+    TEST_ASSERT_EQUAL(1, looper.song.tracks[BASS].count);
+    TEST_ASSERT_FALSE(keys.view.menu);
+}
+
+void test_undo_and_redo() {
+    static Looper looper;
+    static Controller keys(looper);
+    const Track &drums = looper.song.tracks[DRUMS];
+
+    keys.keyDown(KEY_CH_ENTER, false, 0);
+    keys.keyDown('/', false, 0);
+    keys.keyDown(KEY_CH_ENTER, false, 0);
+    keys.keyDown('/', false, 0);
+    keys.keyDown('z', true, 0);
+    TEST_ASSERT_EQUAL(1, drums.count);
+    TEST_ASSERT_EQUAL(1, keys.view.cursorStep);  // back where the change was
+    keys.keyDown('z', true, 0);
+    TEST_ASSERT_EQUAL(0, drums.count);
+    keys.keyDown('y', true, 0);
+    TEST_ASSERT_EQUAL(1, drums.count);
+
+    // A new change discards what could have been redone.
+    keys.keyDown('d', true, 0);  // load the demo
+    keys.keyDown('y', true, 0);
+    TEST_ASSERT_GREATER_THAN(10, drums.count);
+    keys.keyDown('z', true, 0);
+    TEST_ASSERT_EQUAL(1, drums.count);
+}
+
+void test_held_setting_is_one_undo_step() {
+    static Looper looper;
+    static Controller keys(looper);
+    keys.keyDown('=', false, 0);
+    for (uint32_t now = 500; now <= 1000; now += 100) keys.tick(now);
+    keys.keyUp('=');
+    TEST_ASSERT_GREATER_THAN(114, looper.song.bpm);
+    keys.keyDown('z', true, 1100);
+    TEST_ASSERT_EQUAL(110, looper.song.bpm);
+}
+
+void test_undo_takes_back_one_recorded_pass() {
+    static Looper looper;
+    static Controller keys(looper);
+    looper.setBpm(120);
+    const Track &drums = looper.song.tracks[DRUMS];
+    auto hit = [&](char key, int samples) {
+        render(looper, samples);
+        keys.keyDown(key, false, 0);
+        keys.keyUp(key);
+    };
+
+    keys.keyDown(KEY_CH_TAB, false, 0);
+    keys.keyDown(' ', false, 0);
+    hit('a', 100);
+    hit('s', 4 * STEP);
+    hit('d', 16 * STEP);  // second time round
+    TEST_ASSERT_EQUAL(3, drums.count);
+    keys.keyDown('z', true, 0);
+    TEST_ASSERT_EQUAL(2, drums.count);
+    keys.keyDown('z', true, 0);
+    TEST_ASSERT_EQUAL(0, drums.count);
+}
+
 }  // namespace
 
 void setUp() {}
@@ -182,5 +337,12 @@ int main() {
     RUN_TEST(test_longer_loop_repeats_existing_bars);
     RUN_TEST(test_midi_file_structure);
     RUN_TEST(test_keyboard_events_decode_to_positions);
+    RUN_TEST(test_copying_a_bar_repeats_it_into_the_next);
+    RUN_TEST(test_selection_copy_cut_and_paste);
+    RUN_TEST(test_saved_loop_round_trips_and_rejects_damage);
+    RUN_TEST(test_slots_save_load_and_guard_unsaved_work);
+    RUN_TEST(test_undo_and_redo);
+    RUN_TEST(test_held_setting_is_one_undo_step);
+    RUN_TEST(test_undo_takes_back_one_recorded_pass);
     return UNITY_END();
 }
